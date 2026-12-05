@@ -117,21 +117,38 @@ class AppScreensTests(unittest.TestCase):
                 app.run()
                 self.assertEqual(list(app.exception), [])
                 self.assertTrue(any("2日分" in item.value for item in app.success))
-                app.checkbox(key="daily_menu_include_stamps").check().run()
+                app.selectbox(key="daily_menu_type").set_value("archive").run()
                 self.assertNotIn("daily_menu_data", app.session_state)
                 app.button(key="daily_menu_run").click().run()
                 self.assertTrue(app.session_state["daily_menu_report"]["include_stamps"])
                 self.assertEqual(app.session_state["daily_menu_report"]["stamp_copies"], 2)
-                app.checkbox(key="daily_menu_remove_iwato").check().run()
-                self.assertNotIn("daily_menu_data", app.session_state)
-                app.button(key="daily_menu_run").click().run()
                 self.assertTrue(app.session_state["daily_menu_report"]["remove_iwato"])
                 self.assertTrue(app.session_state["daily_menu_report"]["equalize_widths"])
                 self.assertNotIn("daily_menu_equalize_widths", [checkbox.key for checkbox in app.checkbox])
-                self.assertEqual(app.checkbox(key="daily_menu_remove_iwato").label, "特養用　いわと常食（A～I列）を除く")
-                app.session_state["daily_menu_equalize_widths"] = False
+                self.assertNotIn("daily_menu_include_stamps", [checkbox.key for checkbox in app.checkbox])
+                from datetime import date
+                app.date_input(key="daily_menu_start").set_value(date(2026, 11, 2)).run()
+                self.assertNotIn("daily_menu_data", app.session_state)
                 app.button(key="daily_menu_run").click().run()
-                self.assertTrue(app.session_state["daily_menu_report"]["equalize_widths"])
+                self.assertEqual(app.session_state["daily_menu_report"]["days"], 1)
+                self.assertEqual(app.session_state["daily_menu_fname"], "保存用献立_A2縦_20261102-20261102.xlsx")
+                app.date_input(key="daily_menu_end").set_value(date(2026, 11, 1)).run()
+                self.assertNotIn("daily_menu_data", app.session_state)
+                self.assertTrue(any("開始日" in item.value for item in app.error))
+                app.date_input(key="daily_menu_end").set_value(date(2026, 11, 2)).run()
+                app.selectbox(key="daily_menu_type").set_value("order").run()
+                app.button(key="daily_menu_run").click().run()
+                self.assertEqual(app.session_state["daily_menu_report"]["total_pages"], 2)
+                self.assertFalse(app.session_state["daily_menu_report"]["include_stamps"])
+                replacement = menu_fixture()
+                import openpyxl
+                source_book = openpyxl.load_workbook(io.BytesIO(replacement))
+                source_book["月間献立"]["A3"] = "年月日：2026年10月31日"
+                source_book.save(path)
+                source_book.close()
+                app.run()
+                self.assertNotIn("daily_menu_data", app.session_state)
+                self.assertEqual(app.date_input(key="daily_menu_start").value, date(2026, 10, 31))
                 self.assertNotIn("daily_cleanup_run", [button.key for button in app.button])
                 self.assertNotIn("日別シートの後片付け", [expander.label for expander in app.expander])
                 app.selectbox(key="daily_menu_sheet").set_value("別シート").run()
@@ -150,6 +167,10 @@ class AppScreensTests(unittest.TestCase):
                 with patch("importlib.reload", wraps=importlib.reload) as reload_module:
                     app = injected_app(directory).run()
                     app.radio(key="main_page_selector").set_value("⑧ 献立編集").run()
+                    app.session_state["daily_menu_data"] = b"old result"
+                    app.session_state["daily_menu_report"] = {"days": 31}
+                    app.run()
+                    self.assertNotIn("daily_menu_data", app.session_state)
                     self.assertEqual(list(app.exception), [])
                     self.assertEqual(split_menu_daily.OUTPUT_LAYOUT_REVISION, revision)
                     app.run()
@@ -229,3 +250,4 @@ class AppScreensTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

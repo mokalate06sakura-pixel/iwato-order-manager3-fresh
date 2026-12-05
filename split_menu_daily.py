@@ -1,7 +1,10 @@
 """SplitMenuDaily_A3_V4 のWeb版。元ブックのXML・画像を保持して日別シートを追加する。"""
 from io import BytesIO
+from datetime import date, datetime
+import math
 import posixpath
 import re
+import unicodedata
 from xml.dom import minidom
 from xml.parsers.expat import ExpatError
 from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
@@ -16,10 +19,17 @@ PKG = "http://schemas.openxmlformats.org/package/2006/relationships"
 CT = "http://schemas.openxmlformats.org/package/2006/content-types"
 PREFIX = "日別_"
 MEALS = {"朝食", "昼食", "夕食"}
-OUTPUT_LAYOUT_REVISION = "daily-menu-v6-20261117"
+OUTPUT_LAYOUT_REVISION = "daily-menu-v7-20261204"
+OUTPUT_TYPES = {
+    "normal": {"label": "① 通常の献立編集（A3縦・1日1枚）", "filename": "献立編集_A3縦", "pages": 1, "orientation": "portrait", "remove_iwato": False, "stamps": False},
+    "order": {"label": "② 献立発注用／厨房・切菜室（A3横・1日2枚）", "filename": "献立発注用_A2縦", "pages": 2, "orientation": "landscape", "remove_iwato": False, "stamps": False},
+    "archive": {"label": "③ 保存用（A3横・1日2枚・いわと常食除外）", "filename": "保存用献立_A2縦", "pages": 2, "orientation": "landscape", "remove_iwato": True, "stamps": True},
+}
 
 
 def _children(node, name=None):
+    if node is None:
+        return []
     return [n for n in node.childNodes if n.nodeType == n.ELEMENT_NODE and (name is None or n.localName == name)]
 
 
@@ -128,7 +138,7 @@ class _Package:
             view.setAttribute("firstSheet", "0")
         for index, sheet in enumerate(_children(self.sheets)):
             path = self.sheet_path(sheet)
-            if not path.startswith("xl/worksheets/"):
+            if not sheet.getAttribute("name").startswith(PREFIX):
                 continue
             doc = minidom.parseString(self.files[path])
             changed = False
@@ -150,6 +160,9 @@ class _Package:
         with ZipFile(result, "w", ZIP_DEFLATED) as archive:
             for name, data in self.files.items():
                 archive.writestr(name, data)
+        for document in (self.workbook, self.rels, self.types, getattr(self, "layout_styles", None)):
+            if document is not None:
+                document.unlink()
         return result.getvalue()
 
 
@@ -221,7 +234,7 @@ def _add_stamps(book, sheet_path, sheet_id, date_row, stamps, right_align=False,
     new_rels.appendChild(rel_root)
     rel_ids = {}
     offset = max(1, date_row - 2) - 1
-    for original_path, xml in stamps:
+    for stamp_index, (original_path, xml) in enumerate(stamps):
         stamp_doc = minidom.parseString(xml)
         if drawing_doc is None:
             drawing_doc = minidom.Document()
@@ -236,7 +249,8 @@ def _add_stamps(book, sheet_path, sheet_id, date_row, stamps, right_align=False,
                 row_node = _first(position, "row")
                 row_node.firstChild.data = str(max(0, int(_text(row_node)) + delta))
         if right_align:
-            anchor = _right_aligned_stamp(book, drawing_doc, anchor, sheet_path, source, stamp_doc)
+            anchor = _right_aligned_stamp(book, drawing_doc, anchor, sheet_path, source, stamp_doc,
+                                          stamp_index, len(stamps))
         original_rel_path = posixpath.join(posixpath.dirname(original_path), "_rels", posixpath.basename(original_path) + ".rels")
         original_rels = minidom.parseString(book.files[original_rel_path])
         for node in anchor.getElementsByTagName("*"):
@@ -330,7 +344,7 @@ def _row_points(root):
     return {int(r.getAttribute("r")): 0 if r.getAttribute("hidden") == "1" else float(r.getAttribute("ht") or default) for r in rows}, default
 
 
-def _right_aligned_stamp(book, doc, anchor, sheet_path, source, stamp_doc):
+def _right_aligned_stamp(book, doc, anchor, sheet_path, source, stamp_doc, slot_index=0, slot_count=1):
     original = _children(stamp_doc.documentElement)[0]
     extent = _first(original, "ext")
     if extent is None:
@@ -352,8 +366,16 @@ def _right_aligned_stamp(book, doc, anchor, sheet_path, source, stamp_doc):
         width, height = max(1, round(right - left)), max(1, round(bottom - top))
     worksheet = minidom.parseString(book.files[sheet_path])
     widths = [_column_points(s, digit) for s in _column_specs(worksheet.documentElement, 27)]
+    first_row = _first(_first(worksheet.documentElement, "sheetData"), "row")
+    label_row = any("上段 1/2" in book.cell_text(c) for c in _children(first_row, "c"))
     worksheet.unlink()
-    left = max(0, sum(widths) - width / 12700)
+    # 保存用では専用の空白行（80pt）に収め、献立本文に重ねない。
+    if hasattr(book, "print_style_cache"):
+        factor = min(1, 72 * 12700 / height,
+                     (sum(widths) / max(3, slot_count) - 6) * 12700 / width)
+        width, height = max(1, round(width * factor)), max(1, round(height * factor))
+    offset = slot_index * sum(widths) / max(3, slot_count) if hasattr(book, "print_style_cache") else 0
+    left = max(0, sum(widths) - width / 12700 - offset)
     column, remainder = 0, left
     while column < 26 and remainder >= widths[column]:
         remainder -= widths[column]
@@ -369,7 +391,7 @@ def _right_aligned_stamp(book, doc, anchor, sheet_path, source, stamp_doc):
         return element
     replacement = node("oneCellAnchor")
     marker = node("from")
-    for name, value in (("col", column), ("colOff", round(remainder * 12700)), ("row", 0), ("rowOff", 0)):
+    for name, value in (("col", column), ("colOff", round(remainder * 12700)), ("row", int(label_row)), ("rowOff", 0)):
         marker.appendChild(node(name, text=value))
     replacement.appendChild(marker)
     replacement.appendChild(node("ext", {"cx": width, "cy": height}))
@@ -460,6 +482,9 @@ def _compact_layout(book, xml, equalize):
                     formula.appendChild(doc.createTextNode(expression))
         if saved is not None:
             destination = next((c for c in _children(row, "c") if c.getAttribute("r") == saved.getAttribute("r")), None)
+            if destination is not None and (_first(destination, "f") is not None or
+                    (book.cell_text(destination) and book.cell_text(destination) != book.cell_text(saved))):
+                raise ValueError(f"{row.getAttribute('r')}行目：いわと常食の見出しの移動先にデータがあります。元シートの見出し位置を確認してください。")
             old_style = int(destination.getAttribute("s") or 0) if destination is not None else 0
             saved.setAttribute("s", str(_restore_label_style(book, int(saved.getAttribute("s") or 0), old_style)))
             if destination is not None:
@@ -515,7 +540,7 @@ def _compact_layout(book, xml, equalize):
     return result
 
 
-def _daily_xml(source, selected_rows, shared_formulas):
+def _daily_xml(source, selected_rows, shared_formulas, stamp_band=False, translate_formulas=True):
     doc = minidom.Document()
     root = doc.importNode(source.documentElement, False)
     doc.appendChild(root)
@@ -523,12 +548,14 @@ def _daily_xml(source, selected_rows, shared_formulas):
     for node in _children(source.documentElement):
         if node.localName in keep:
             root.appendChild(doc.importNode(node, node.localName not in ("sheetData", "mergeCells")))
-    mapping = {old: new for new, old in enumerate(selected_rows, 1)}
+    mapping = {old: new for new, old in enumerate(selected_rows, 2 if stamp_band else 1)}
     original_data = _first(source.documentElement, "sheetData")
     rows = {int(r.getAttribute("r")): r for r in _children(original_data, "row")}
     data = _first(root, "sheetData")
     for node in list(data.childNodes):
         data.removeChild(node)
+    if stamp_band:
+        data.appendChild(_element(doc, "row", {"r": 1, "ht": 80, "customHeight": 1}))
     for old, new in mapping.items():
         row = doc.importNode(rows[old], True) if old in rows else _element(doc, "row")
         row.setAttribute("r", str(new))
@@ -548,7 +575,8 @@ def _daily_xml(source, selected_rows, shared_formulas):
                 if formula.getAttribute("t") == "shared" and not expression:
                     master, expression = shared_formulas[formula.getAttribute("si")]
                     expression = Translator("=" + expression, origin=master).translate_formula(origin)[1:]
-                translated = Translator("=" + expression, origin=origin).translate_formula(dest)[1:]
+                translated = (Translator("=" + expression, origin=origin).translate_formula(dest)[1:]
+                              if translate_formulas else expression)
                 for attr in list(formula.attributes.keys()):
                     formula.removeAttribute(attr)
                 for node in list(formula.childNodes):
@@ -557,13 +585,17 @@ def _daily_xml(source, selected_rows, shared_formulas):
         data.appendChild(row)
     dim = _first(root, "dimension")
     if dim is not None:
-        dim.setAttribute("ref", f"A1:AJ{len(selected_rows)}")
+        dim.setAttribute("ref", f"A1:AJ{len(selected_rows) + int(stamp_band)}")
     merges = _first(root, "mergeCells")
     if merges is not None:
         for original_merge in _children(_first(source.documentElement, "mergeCells")):
             a, b, c, d = range_boundaries(original_merge.getAttribute("ref"))
             hits = [mapping[r] for r in range(b, d + 1) if r in mapping]
             if hits and c <= 36:
+                top_cell = next((cell for cell in _children(rows.get(b), "c")
+                                 if cell.getAttribute("r") == f"{get_column_letter(a)}{b}"), None)
+                if b not in mapping and d > b and _text(top_cell):
+                    raise ValueError(f"結合範囲 {original_merge.getAttribute('ref')} が日付またはセレクトBの区切りをまたいでいます。元シートの結合範囲を確認してください。")
                 merge = doc.importNode(original_merge, True)
                 left = re.match(r"[A-Z]+", merge.getAttribute("ref")).group()
                 right = re.search(r":([A-Z]+)", merge.getAttribute("ref"))
@@ -607,58 +639,479 @@ def _daily_xml(source, selected_rows, shared_formulas):
     return result
 
 
-def split_menu_daily(data, sheet_name, include_stamps=False, remove_iwato=False, equalize_widths=False):
-    """元シートを残し、日別A3縦1ページのブックと処理件数を返す。"""
-    book = _Package(data)
-    if equalize_widths and not remove_iwato:
-        raise ValueError("3区分の幅を調整する場合は「いわと常食を除く」も選択してください。")
-    source_path, source = book.source(sheet_name)
+def _layout_style(book, style_id, minimum):
+    if not hasattr(book, "layout_styles"):
+        book.layout_styles = minidom.parseString(book.files["xl/styles.xml"])
+        book.label_styles = {}
+    if not hasattr(book, "print_style_cache"):
+        book.print_style_cache = {}
+    key = style_id, minimum
+    if key in book.print_style_cache:
+        return book.print_style_cache[key]
+    styles = book.layout_styles
+    xfs = _first(styles.documentElement, "cellXfs")
+    fonts = _first(styles.documentElement, "fonts")
+    xf = _children(xfs)[style_id].cloneNode(True)
+    font = _children(fonts)[int(xf.getAttribute("fontId") or 0)].cloneNode(True)
+    size = _first(font, "sz")
+    points = max(minimum, float(size.getAttribute("val")) if size is not None else 11)
+    if size is None:
+        size = _element(styles, "sz")
+        font.appendChild(size)
+    size.setAttribute("val", str(points))
+    xf.setAttribute("fontId", str(len(_children(fonts))))
+    fonts.appendChild(font)
+    fonts.setAttribute("count", str(len(_children(fonts))))
+    xf.setAttribute("applyFont", "1")
+    alignment = _first(xf, "alignment")
+    if alignment is None:
+        alignment = _element(styles, "alignment")
+        # alignment precedes protection in CT_Xf.
+        protection = _first(xf, "protection")
+        xf.insertBefore(alignment, protection) if protection is not None else xf.appendChild(alignment)
+    alignment.setAttribute("wrapText", "1")
+    alignment.setAttribute("shrinkToFit", "0")
+    xf.setAttribute("applyAlignment", "1")
+    result = len(_children(xfs))
+    xfs.appendChild(xf)
+    xfs.setAttribute("count", str(result + 1))
+    book.print_style_cache[key] = result, points
+    return result, points
+
+
+def _line_units(text):
+    return sum(1.0 if unicodedata.east_asian_width(ch) in ("W", "F", "A") else 0.58 for ch in text)
+
+
+def _page_labels(book, doc, split, count, day):
+    """奇偶・先頭ヘッダーに依存せず、各ページの先頭行へ上下ラベルを追加する。"""
+    root = doc.documentElement
+    data = _first(root, "sheetData")
+    rows = _children(data, "row")
+    def moved(row):
+        return row + 1 + int(row > split)
+    pattern = re.compile(r"(\$?[A-Z]{1,3}\$?)([1-9]\d*)$")
+    for row in rows:
+        original = int(row.getAttribute("r"))
+        row.setAttribute("r", str(moved(original)))
+        for cell in _children(row, "c"):
+            col, number = coordinate_from_string(cell.getAttribute("r"))
+            cell.setAttribute("r", f"{col}{moved(number)}")
+            formula = _first(cell, "f")
+            if formula is not None:
+                tokens = Tokenizer("=" + _text(formula)).items
+                for token in tokens:
+                    if token.subtype != "RANGE" or "!" in token.value:
+                        continue
+                    matches = [pattern.fullmatch(part) for part in token.value.split(":")]
+                    if all(matches):
+                        token.value = ":".join(m[1] + str(moved(int(m[2]))) for m in matches)
+                for child in list(formula.childNodes):
+                    formula.removeChild(child)
+                formula.appendChild(doc.createTextNode("".join(t.value for t in tokens)))
+    merges = _first(root, "mergeCells")
+    for merge in _children(merges):
+        a, b, c, d = range_boundaries(merge.getAttribute("ref"))
+        merge.setAttribute("ref", f"{get_column_letter(a)}{moved(b)}:{get_column_letter(c)}{moved(d)}")
+    style, _ = _layout_style(book, 0, 11)
+    for number, label, before in ((1, "上段 1/2", rows[0]),
+                                  (split + 2, "下段 2/2", rows[split])):
+        row = _element(doc, "row", {"r": number, "ht": 20, "customHeight": 1})
+        cell = _element(doc, "c", {"r": f"A{number}", "s": style, "t": "inlineStr"})
+        inline = _element(doc, "is")
+        text = _element(doc, "t")
+        text.appendChild(doc.createTextNode(f"{day:%Y年%m月%d日}　{label}"))
+        inline.appendChild(text)
+        cell.appendChild(inline)
+        row.appendChild(cell)
+        data.insertBefore(row, before)
+        merges.appendChild(_element(doc, "mergeCell", {"ref": f"A{number}:{get_column_letter(count)}{number}"}))
+    merges.setAttribute("count", str(len(_children(merges))))
+    dimension = _first(root, "dimension")
+    if dimension is not None:
+        dimension.setAttribute("ref", f"A1:{get_column_letter(count)}{len(rows) + 2}")
+    return split + 1
+
+
+def _split_position(root, texts, heights, column_count):
+    """行高を基準に、結合・料理と食材の帯をまたがない候補を評価する。"""
+    last = len(heights)
+    if not hasattr(root, "_menu_break_candidates"):
+        merges = [range_boundaries(m.getAttribute("ref")) for m in _children(_first(root, "mergeCells"))]
+        meals = {r for r, values in texts.items() if any(v.strip() in MEALS for v in values.values())}
+        blocked_merges = {r for _, top, _, bottom in merges for r in range(top, bottom)}
+        blocked_dishes = set()
+        for col in range(1, column_count + 1, 9):
+            starts = {r for r, values in texts.items()
+                      if values.get(col, "").lstrip().startswith(("■", "□", "◆", "●"))}
+            starts.update(b for a, b, c, d in merges if a == col and c == col + 8 and b == d and b > 4
+                          and texts.get(b, {}).get(col, "").strip() not in MEALS
+                          and texts.get(b, {}).get(col, "").strip() not in ("<A>", "<B>"))
+            starts = sorted(starts)
+            for index, start in enumerate(starts):
+                stops = [last + 1] + ([starts[index + 1]] if index + 1 < len(starts) else [])
+                stops.extend(m for m in meals if m > start)
+                end = min(stops) - 1
+                while end > start and not any(texts.get(end, {}).values()):
+                    end -= 1
+                blocked_dishes.update(range(start, end))
+        nonempty = [0]
+        for r in range(1, last + 1):
+            nonempty.append(nonempty[-1] + int(any(texts.get(r, {}).values())))
+        candidates = [r for r in range(4, last) if nonempty[r] > 0 and nonempty[last] > nonempty[r]
+                      and r not in meals and r not in blocked_merges]
+        if not candidates:
+            raise ValueError("結合セルをまたがずに上下2ページへ分割できません。元シートの結合範囲を確認してください。")
+        safe = [r for r in candidates if r not in blocked_dishes]
+        root._menu_break_candidates = safe or candidates, meals, not bool(safe)
+    choices, meals, fallback = root._menu_break_candidates
+    prefix = [0]
+    for r in range(1, last + 1):
+        prefix.append(prefix[-1] + heights[r])
+    def score(r):
+        # 行高の差を主に評価し、近い候補では食事区分の直前を優先する。
+        return abs(prefix[r] - (prefix[last] - prefix[r])) + (0 if r + 1 in meals else prefix[last] * 0.01)
+    split = min(choices, key=lambda r: (score(r), r))
+    return split, [prefix[split], prefix[last] - prefix[split]], fallback
+
+
+def _print_layout(book, xml, config, plan, stamp_band):
+    doc = minidom.parseString(xml)
+    root = doc.documentElement
+    count = 27 if config["remove_iwato"] else 36
+    rows = _children(_first(root, "sheetData"), "row")
+    # 元帳は空セルへの文字のはみ出しで見出しを表示している。
+    # 折り返しを有効にする出力では、空いている見出し欄を結合して幅を確保する。
+    merge_node = _first(root, "mergeCells")
+    if merge_node is None:
+        merge_node = _element(doc, "mergeCells")
+        before = next((n for n in _children(root) if n.localName in
+                       ("printOptions", "pageMargins", "pageSetup", "headerFooter")), None)
+        root.insertBefore(merge_node, before) if before is not None else root.appendChild(merge_node)
+    for row in rows:
+        number = int(row.getAttribute("r"))
+        values = {column_index_from_string(coordinate_from_string(c.getAttribute("r"))[0]): book.cell_text(c) or "="
+                  for c in _children(row, "c") if book.cell_text(c) or _first(c, "f") is not None}
+        label = values.get(1, "").lstrip()
+        right = count if label.startswith(("現場", "年月日")) else (8 if label in MEALS else 0)
+        if right and not any(1 < c <= right for c in values):
+            overlapping = [m for m in _children(merge_node) if
+                           range_boundaries(m.getAttribute("ref"))[1] <= number <= range_boundaries(m.getAttribute("ref"))[3]]
+            if all(range_boundaries(m.getAttribute("ref"))[1] == range_boundaries(m.getAttribute("ref"))[3]
+                   and range_boundaries(m.getAttribute("ref"))[2] <= right for m in overlapping):
+                for m in overlapping:
+                    merge_node.removeChild(m)
+                merge_node.appendChild(_element(doc, "mergeCell", {"ref": f"A{number}:{get_column_letter(right)}{number}"}))
+    merge_node.setAttribute("count", str(len(_children(merge_node))))
+    base_heights, default = _row_points(root)
+    texts, records = {}, []
+    merges = [range_boundaries(m.getAttribute("ref")) for m in _children(_first(root, "mergeCells"))]
+    merged = {(a, b): (c, d) for a, b, c, d in merges}
+    minimum = 14 if config["orientation"] == "landscape" else 11
+    for row in rows:
+        number = int(row.getAttribute("r"))
+        texts[number] = {}
+        for cell in _children(row, "c"):
+            text = book.cell_text(cell)
+            if not text and _first(cell, "f") is not None:
+                text = "0.000"
+            if not text:
+                continue
+            col = column_index_from_string(coordinate_from_string(cell.getAttribute("r"))[0])
+            texts[number][col] = text
+            style, size = _layout_style(book, int(cell.getAttribute("s") or 0), minimum)
+            cell.setAttribute("s", str(style))
+            end_col, end_row = merged.get((col, number), (col, number))
+            records.append((col, number, min(count, end_col), end_row, text, size))
+        # 元の折り畳み状態で文字が印刷から欠落しないよう、出力行は表示する。
+        row.setAttribute("hidden", "0")
+        if row.hasAttribute("collapsed"):
+            row.removeAttribute("collapsed")
+    specs = _column_specs(root, count)
+    digit = _digit_points(book)
+    # Excelの書体ヒンティング・画面DPIによる列幅の丸めを各列3ptまで見込む。
+    # 固定倍率では、この差を無視すると右端だけが次ページへ送られる。
+    column_allowance = 3.0
+    source_width = sum(max(0.5, float(s["width"])) * digit + column_allowance for s in specs)
+    proportions = []
+    for start in range(0, count, 9):
+        group = [max(0.5, float(s["width"])) for s in specs[start:start + 9]]
+        total = sum(group)
+        proportions.extend(w / total / (count / 9) for w in group)
+    landscape = config["orientation"] == "landscape"
+    paper_width, paper_height = (420, 297) if landscape else (297, 420)
+    width = paper_width / 25.4 * 72 - 2 * 0.20 * 72
+    height = paper_height / 25.4 * 72 - 2 * 0.28 * 72
+    # 余白を小さくし、端数・プリンタの丸めに1.5%の余裕を残す。
+    available_width, available_height = width * 0.985, height * 0.985
+    pages = 1 if plan["is_b"] else config["pages"]
+    result = None
+    for percent in range(100, 9, -1):
+        scale = percent / 100
+        # 高さが原因で縮小する時だけ幅を補う。過度な列幅拡大は上限で抑える。
+        target_width = min(available_width / scale, source_width * 2.5)
+        widths = [max(1, math.floor((target_width * p - column_allowance) / digit * 256) / 256) for p in proportions]
+        if max(widths) > 255:
+            continue
+        points = [w * digit + column_allowance for w in widths]
+        heights = {r: max(base_heights.get(r, default), 1) for r in range(1, len(rows) + 1)}
+        for r in heights:
+            if not any(texts.get(r, {}).values()) and not (stamp_band and r == 1):
+                heights[r] = min(heights[r], 6)
+        for col, row, end_col, end_row, text, size in records:
+            cell_width = max(1, sum(points[col - 1:end_col]) - 6)
+            lines = sum(max(1, math.ceil(_line_units(line) * size * 1.06 / cell_width))
+                        for line in text.strip().split("\n"))
+            required = lines * size * 1.28 + 3
+            if row == end_row:
+                heights[row] = max(heights[row], required)
+            else:
+                present = sum(heights[r] for r in range(row, end_row + 1))
+                if present < required:
+                    extra = (required - present) / (end_row - row + 1)
+                    for r in range(row, end_row + 1):
+                        heights[r] += extra
+        split, half_heights, fallback = (None, [sum(heights.values())], False)
+        if pages == 2:
+            split, half_heights, fallback = _split_position(root, texts, heights, count)
+            half_heights = [h + 20 for h in half_heights]
+        if max(half_heights) * scale <= available_height and sum(points) * scale <= available_width + 0.1:
+            result = percent, widths, heights, split, half_heights, fallback
+            break
+    if result is None:
+        raise ValueError(f"{plan['date']}：Excelの最小印刷倍率10%でも指定ページ数に収まりません。行高や結合範囲を確認してください。")
+    percent, widths, heights, split, half_heights, fallback = result
+    for row in rows:
+        row.setAttribute("ht", str(round(heights[int(row.getAttribute("r"))], 2)))
+        row.setAttribute("customHeight", "1")
+        if float(row.getAttribute("ht")) > 409:
+            raise ValueError(f"{plan['date']}：長い文字を表示するための行高がExcelの上限を超えます。元シートの結合・改行を確認してください。")
+    cols = _first(root, "cols")
+    if cols is None:
+        cols = _element(doc, "cols")
+        root.insertBefore(cols, _first(root, "sheetData"))
+    for child in list(cols.childNodes):
+        cols.removeChild(child)
+    for index, (spec, col_width) in enumerate(zip(specs, widths), 1):
+        cols.appendChild(_element(doc, "col", {**spec, "min": index, "max": index,
+                                               "width": col_width, "customWidth": 1, "hidden": 0}))
+    margins = _first(root, "pageMargins")
+    if margins is None:
+        margins = _element(doc, "pageMargins")
+        root.insertBefore(margins, _first(root, "pageSetup"))
+    for key, val in {"left": .20, "right": .20, "top": .28, "bottom": .28, "header": .10, "footer": .10}.items():
+        margins.setAttribute(key, str(val))
+    setup = _first(root, "pageSetup")
+    setup.setAttribute("orientation", config["orientation"])
+    setup.setAttribute("pageOrder", "downThenOver")
+    setup.setAttribute("firstPageNumber", "1")
+    setup.setAttribute("useFirstPageNumber", "1")
+    fit = _first(_first(root, "sheetPr"), "pageSetUpPr")
+    if pages == 2:
+        fit.setAttribute("fitToPage", "0")
+        setup.setAttribute("scale", str(percent))
+        for attr in ("fitToWidth", "fitToHeight"):
+            if setup.hasAttribute(attr):
+                setup.removeAttribute(attr)
+    else:
+        fit.setAttribute("fitToPage", "1")
+        setup.setAttribute("fitToWidth", "1")
+        setup.setAttribute("fitToHeight", "1")
+    header = _first(root, "headerFooter")
+    if header is None:
+        header = _element(doc, "headerFooter")
+        root.appendChild(header)
+    for child in list(header.childNodes):
+        header.removeChild(child)
+    # 上下ラベルは本文行へ置く。Excelのグループ印刷で奇偶・先頭判定が変わっても維持できる。
+    header.setAttribute("differentOddEven", "0")
+    header.setAttribute("differentFirst", "0")
+    header.setAttribute("scaleWithDoc", "0")
+    for tag, label in (("oddHeader", "セレクトB 1/1" if plan["is_b"] else "1/1"),):
+        node = _element(doc, tag)
+        if pages != 2:
+            node.appendChild(doc.createTextNode(f"&L&8 {plan['date']:%Y年%m月%d日}&R&8 {label}"))
+        header.appendChild(node)
+    if split is not None:
+        split = _page_labels(book, doc, split, count, plan["date"])
+        breaks = _element(doc, "rowBreaks", {"count": 1, "manualBreakCount": 1})
+        breaks.appendChild(_element(doc, "brk", {"id": split, "min": 0, "max": 16383, "man": 1}))
+        root.appendChild(breaks)
+    book.files["xl/styles.xml"] = _xml(book.layout_styles)
+    warnings = []
+    smallest = min((size for _, _, _, _, _, size in records), default=minimum) * percent / 100
+    if smallest < 7:
+        warnings.append(f"{plan['date']}（{'セレクトB' if plan['is_b'] else '通常献立'}）：推定印刷文字が約{smallest:.1f}ptです。Excel印刷プレビューで読みやすさを確認してください。")
+    if fallback:
+        warnings.append(f"{plan['date']}：料理と食材をすべて同じページに収める分割位置がなく、結合セルを避けて分割しました。境界を確認してください。")
+    result = _xml(doc)
+    doc.unlink()
+    return result, {"sheet": plan["name"], "date": plan["date"].isoformat(), "pages": pages,
+                       "row_count": len(rows) + (2 if pages == 2 else 0),
+                       "split_after_row": split, "scale_percent": percent, "estimated_min_font_pt": round(smallest, 1),
+                       "width_points": round(sum(w * digit + column_allowance for w in widths), 2),
+                       "page_heights_points": [round(h, 2) for h in half_heights],
+                       "printable_width_points": width, "printable_height_points": height,
+                       "warnings": warnings}
+
+
+def _as_date(value):
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    try:
+        return date.fromisoformat(str(value))
+    except ValueError as exc:
+        raise ValueError("対象期間は年月日で指定してください。") from exc
+
+
+def _menu_plans(book, source):
     rows = _children(_first(source.documentElement, "sheetData"), "row")
-    texts = {int(row.getAttribute("r")): {coordinate_from_string(c.getAttribute("r"))[0]: book.cell_text(c) for c in _children(row, "c")} for row in rows}
-    dates = [(r, cols["A"]) for r, cols in texts.items() if cols.get("A", "").startswith("年月日：")]
-    dates.sort()
+    texts = {int(r.getAttribute("r")): {coordinate_from_string(c.getAttribute("r"))[0]: book.cell_text(c)
+                                     for c in _children(r, "c")} for r in rows}
+    dates = []
+    for row, cols in sorted(texts.items()):
+        label = unicodedata.normalize("NFKC", cols.get("A", "")).strip()
+        if not re.match(r"年月日\s*:", label):
+            continue
+        match = re.search(r"(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日", label)
+        try:
+            day = date(*map(int, match.groups())) if match else None
+        except ValueError as exc:
+            raise ValueError(f"{row}行目の日付が正しくありません：{label}") from exc
+        if day is None:
+            raise ValueError(f"{row}行目の日付を読み取れません。例：年月日：2026年12月1日")
+        dates.append((row, day))
     if not dates:
         raise ValueError("A列に「年月日：」で始まる日付行がありません。元の献立シートを選んでください。")
-    last = max((r for r, cols in texts.items() if any(cols.values())), default=0)
+    if len({d for _, d in dates}) != len(dates):
+        raise ValueError("同じ日付の行が複数あります。元シートの日付を確認してください。")
+    last = max(r for r, cols in texts.items() if any(cols.values()))
     plans = []
-    plan_dates = {}
-    b_count = 0
-    for index, (date_row, label) in enumerate(dates):
-        match = re.search(r"年\s*(\d+)月\s*(\d+)日", label[4:])
-        if match is None:
-            raise ValueError(f"{date_row}行目の日付を読み取れません。例：年月日：2026年11月17日")
-        name = PREFIX + f"{int(match[1])}月{int(match[2])}日"
+    years = {day.year for _, day in dates}
+    for index, (date_row, day) in enumerate(dates):
         start = max(1, date_row - 2)
         end = dates[index + 1][0] - 3 if index + 1 < len(dates) else last
         markers = [r for r in range(start, end + 1) if "<B>" in texts.get(r, {}).values()]
         if len(markers) > 1:
-            raise ValueError(f"{name}に<B>が複数あります。1日1か所のセレクト献立に対応しています。")
+            raise ValueError(f"{day}に<B>が複数あります。1日1か所のセレクト献立に対応しています。")
         main_rows = list(range(start, end + 1))
         b_rows = None
         if markers:
             b_start = markers[0]
-            next_meal = next((r for r in range(b_start + 1, end + 1) if texts.get(r, {}).get("A") in MEALS), end + 1)
-            meal = next((r for r in range(b_start - 1, start - 1, -1) if texts.get(r, {}).get("A") in MEALS), None)
+            next_meal = next((r for r in range(b_start + 1, end + 1)
+                              if texts.get(r, {}).get("A") in MEALS), end + 1)
+            meal = next((r for r in range(b_start - 1, start - 1, -1)
+                         if texts.get(r, {}).get("A") in MEALS), None)
             b_rows = list(range(start, start + 4)) + ([meal] if meal else []) + list(range(b_start, next_meal))
             if len(b_rows) != len(set(b_rows)):
-                raise ValueError(f"{name}のセレクト献立の位置を確認してください。先頭4行とBの帯が重複しています。")
+                raise ValueError(f"{day}のセレクト献立の位置を確認してください。先頭4行とBの帯が重複しています。")
             main_rows = [r for r in main_rows if not b_start <= r < next_meal]
-            b_count += 1
-        plans.append((name, main_rows))
-        plan_dates[name] = date_row
-        if b_rows:
-            plans.append((name + "_B", b_rows))
-            plan_dates[name + "_B"] = date_row
-    if len({name for name, _ in plans}) != len(plans):
-        raise ValueError("同じ月日の行が複数あります。1か月分の献立を選んでください。")
+        name = PREFIX + (f"{day.year}年" if len(years) > 1 else "") + f"{day.month}月{day.day}日"
+        for is_b, selected in ((False, main_rows), (True, b_rows)):
+            if selected:
+                plans.append({"name": name + ("_B" if is_b else ""), "rows": selected,
+                              "date": day, "date_row": date_row, "is_b": is_b})
+    return plans, dates
+
+
+def inspect_menu(data, sheet_name):
+    """Excelに存在する日付とB追加枚数の計算材料を返す。空白日は作らない。"""
+    book = _Package(data)
+    _, source = book.source(sheet_name)
+    plans, _ = _menu_plans(book, source)
+    return {"dates": sorted(p["date"] for p in plans if not p["is_b"]),
+            "select_dates": sorted(p["date"] for p in plans if p["is_b"])}
+
+
+def output_filename(output_type, start_date, end_date):
+    return f"{OUTPUT_TYPES[output_type]['filename']}_{_as_date(start_date):%Y%m%d}-{_as_date(end_date):%Y%m%d}.xlsx"
+
+
+def _preserve_formulas(book, xml, source, source_name, selected_rows, shared, remove_iwato, stamp_band):
+    """同日内参照を再配置し、出力範囲外・除外列への参照は保持した元シートへ向ける。"""
+    doc = minidom.parseString(xml)
+    mapping = {r: n for n, r in enumerate(selected_rows, 2 if stamp_band else 1)}
+    cells = {c.getAttribute("r"): c for c in doc.getElementsByTagNameNS(MAIN, "c")}
+    source_ref = "'" + source_name.replace("'", "''") + "'!"
+    pattern = re.compile(r"(\$?)([A-Z]{1,3})(\$?)([1-9]\d*)$")
+    for cell in source.getElementsByTagNameNS(MAIN, "c"):
+        col_name, row = coordinate_from_string(cell.getAttribute("r"))
+        col = column_index_from_string(col_name)
+        if row not in mapping or col > 36 or (remove_iwato and col <= 9):
+            continue
+        formula = _first(cell, "f")
+        if formula is None:
+            continue
+        expression = _text(formula)
+        if formula.getAttribute("t") == "shared" and not expression:
+            master, expression = shared[formula.getAttribute("si")]
+            expression = Translator("=" + expression, origin=master).translate_formula(cell.getAttribute("r"))[1:]
+        tokens = Tokenizer("=" + expression).items
+        for token in tokens:
+            if token.subtype != "RANGE" or "!" in token.value or "[" in token.value:
+                continue
+            parts = token.value.split(":")
+            matches = [pattern.fullmatch(part) for part in parts]
+            if not all(matches):
+                # 列全体・行全体の参照は元シートを使い、削除列とB帯の影響を避ける。
+                if re.fullmatch(r"\$?[A-Z]+:\$?[A-Z]+|\$?\d+:\$?\d+", token.value):
+                    token.value = source_ref + token.value
+                continue
+            cols = [column_index_from_string(m[2]) for m in matches]
+            row_numbers = [int(m[4]) for m in matches]
+            lo, hi = min(row_numbers), max(row_numbers)
+            kept = sum(lo <= r <= hi for r in mapping)
+            if (min(cols) <= (9 if remove_iwato else 0) or max(cols) > 36
+                    or kept != hi - lo + 1):
+                token.value = source_ref + token.value
+            else:
+                token.value = ":".join(m[1] + get_column_letter(c - (9 if remove_iwato else 0))
+                                       + m[3] + str(mapping[r])
+                                       for m, c, r in zip(matches, cols, row_numbers))
+        dest = f"{get_column_letter(col - (9 if remove_iwato else 0))}{mapping[row]}"
+        target = cells[dest]
+        copied = _first(target, "f")
+        for child in list(copied.childNodes):
+            copied.removeChild(child)
+        copied.appendChild(doc.createTextNode("".join(t.value for t in tokens)))
+    result = _xml(doc)
+    doc.unlink()
+    return result
+
+
+def split_menu_daily(data, sheet_name, include_stamps=False, remove_iwato=False, equalize_widths=False,
+                     *, output_type=None, start_date=None, end_date=None):
+    """元XMLを保持して出力を追加。旧呼び出しも受け付け、画面では用途を必須指定する。"""
+    book = _Package(data)
+    if output_type is not None:
+        if output_type not in OUTPUT_TYPES:
+            raise ValueError("出力する献立表の種類を選択してください。")
+        config = OUTPUT_TYPES[output_type]
+        include_stamps, remove_iwato = config["stamps"], config["remove_iwato"]
+        equalize_widths = remove_iwato
+    if equalize_widths and not remove_iwato:
+        raise ValueError("3区分の幅を調整する場合は「いわと常食を除く」も選択してください。")
+    source_path, source = book.source(sheet_name)
+    plans, dates = _menu_plans(book, source)
+    start = _as_date(start_date) if start_date is not None else min(d for _, d in dates)
+    end = _as_date(end_date) if end_date is not None else max(d for _, d in dates)
+    if start > end:
+        raise ValueError("開始日は終了日以前にしてください。")
+    plans = [p for p in plans if start <= p["date"] <= end]
+    if not plans:
+        raise ValueError("対象期間に献立がありません。開始日と終了日を確認してください。")
     shared = {}
     for cell in source.getElementsByTagNameNS(MAIN, "c"):
         formula = _first(cell, "f")
         if formula is not None and formula.getAttribute("t") == "shared" and _text(formula):
             shared[formula.getAttribute("si")] = (cell.getAttribute("r"), _text(formula))
     removed = book.remove_daily()
-    stamps, stamp_groups = _find_stamps(book, source_path, source, [r for r, _ in dates], remove=not include_stamps and not remove_iwato)
+    # 元シートのXML・drawing・mediaには手を加えない。
+    stamps, stamp_groups = _find_stamps(book, source_path, source, [r for r, _ in dates], remove=False)
     stamp_copies = 0
+    warnings, layouts = [], []
     first_index = len(_children(book.sheets))
     sheet_id = max(int(s.getAttribute("sheetId")) for s in _children(book.sheets))
     names = _first(book.workbook.documentElement, "definedNames")
@@ -666,7 +1119,8 @@ def split_menu_daily(data, sheet_name, include_stamps=False, remove_iwato=False,
         names = _element(book.workbook, "definedNames")
         calc = _first(book.workbook.documentElement, "calcPr")
         book.workbook.documentElement.insertBefore(names, calc) if calc is not None else book.workbook.documentElement.appendChild(names)
-    for offset, (name, selected_rows) in enumerate(plans):
+    for offset, plan in enumerate(plans):
+        name, selected_rows = plan["name"], plan["rows"]
         sheet_id += 1
         path = f"xl/worksheets/daily{sheet_id}.xml"
         while path in book.files:
@@ -687,17 +1141,43 @@ def split_menu_daily(data, sheet_name, include_stamps=False, remove_iwato=False,
         override.setAttribute("PartName", "/" + path)
         override.setAttribute("ContentType", "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml")
         book.types.documentElement.appendChild(override)
+        # 従来と同じくAG列以降・日付近傍の画像を承認欄として扱う。
+        selected_stamps = stamp_groups[plan["date_row"]]
+        if remove_iwato and output_type is None:
+            selected_stamps = selected_stamps[:1]
+        band = bool(output_type and include_stamps and selected_stamps)
+        book.files[path] = _daily_xml(source, selected_rows, shared, stamp_band=band,
+                                      translate_formulas=output_type is None)
+        if remove_iwato:
+            book.files[path] = _compact_layout(book, book.files[path], equalize_widths and output_type is None)
+        if output_type:
+            book.files[path] = _preserve_formulas(book, book.files[path], source, sheet_name, selected_rows,
+                                                  shared, remove_iwato, band)
+            book.files[path], layout = _print_layout(book, book.files[path], config, plan, band)
+            layouts.append(layout)
+            warnings.extend(layout["warnings"])
         area = _element(book.workbook, "definedName", {"name": "_xlnm.Print_Area", "localSheetId": first_index + offset})
         print_end = "AA" if remove_iwato else "AJ"
-        area.appendChild(book.workbook.createTextNode(f"'{name}'!$A$1:${print_end}${len(selected_rows)}"))
+        row_count = layout["row_count"] if output_type else len(selected_rows) + int(band)
+        area.appendChild(book.workbook.createTextNode(f"'{name}'!$A$1:${print_end}${row_count}"))
         names.appendChild(area)
-        book.files[path] = _daily_xml(source, selected_rows, shared)
-        if remove_iwato:
-            book.files[path] = _compact_layout(book, book.files[path], equalize_widths)
         if include_stamps:
-            selected_stamps = stamp_groups[plan_dates[name]][:1] if remove_iwato else stamp_groups[plan_dates[name]]
-            stamp_copies += _add_stamps(book, path, sheet_id, plan_dates[name], selected_stamps, right_align=remove_iwato, source=source)
-    return book.finish(first_index), {"days": len(dates), "select_days": b_count, "stamps_removed": stamps if not include_stamps and not remove_iwato else 0, "stamps_kept": stamps if include_stamps or remove_iwato else 0, "stamp_copies": stamp_copies, "include_stamps": bool(include_stamps), "remove_iwato": bool(remove_iwato), "equalize_widths": bool(equalize_widths), "old_sheets_removed": removed, "sheets": [name for name, _ in plans]}
+            if not selected_stamps:
+                warnings.append(f"{plan['date']}（{'セレクトB' if plan['is_b'] else '通常献立'}）：元Excelに承認スタンプ画像が見つかりません。")
+            stamp_copies += _add_stamps(book, path, sheet_id, plan["date_row"], selected_stamps,
+                                       right_align=remove_iwato, source=source)
+    days = sum(not p["is_b"] for p in plans)
+    b_count = sum(p["is_b"] for p in plans)
+    basic_pages = days * (OUTPUT_TYPES[output_type]["pages"] if output_type else 1)
+    report = {"days": days, "select_days": b_count, "stamps_removed": 0, "stamps_kept": stamps,
+              "stamp_copies": stamp_copies, "include_stamps": bool(include_stamps),
+              "remove_iwato": bool(remove_iwato), "equalize_widths": bool(equalize_widths),
+              "old_sheets_removed": removed, "sheets": [p["name"] for p in plans],
+              "output_type": output_type, "start_date": start.isoformat(), "end_date": end.isoformat(),
+              "basic_pages": basic_pages, "additional_pages": b_count, "total_pages": basic_pages + b_count,
+              "warnings": list(dict.fromkeys(warnings)), "layouts": layouts}
+    source.unlink()
+    return book.finish(first_index), report
 
 
 def cleanup_daily_sheets(data):
@@ -705,3 +1185,4 @@ def cleanup_daily_sheets(data):
     book = _Package(data)
     removed = book.remove_daily()
     return book.finish(), removed
+
