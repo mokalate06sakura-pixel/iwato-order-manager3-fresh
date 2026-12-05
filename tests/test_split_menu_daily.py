@@ -113,10 +113,11 @@ class DailyMenuTests(unittest.TestCase):
         result, report = split_menu_daily(data, "月間献立")
         book = openpyxl.load_workbook(BytesIO(result))
         original = openpyxl.load_workbook(BytesIO(data))
-        self.assertEqual(report, {"days": 2, "select_days": 1, "stamps_removed": 1, "old_sheets_removed": 1,
-                                 "stamps_kept": 0, "stamp_copies": 0, "include_stamps": False,
+        expected = {"days": 2, "select_days": 1, "stamps_removed": 0, "old_sheets_removed": 1,
+                                 "stamps_kept": 1, "stamp_copies": 0, "include_stamps": False,
                                  "remove_iwato": False, "equalize_widths": False,
-                                 "sheets": ["日別_11月1日", "日別_11月1日_B", "日別_11月2日"]})
+                                 "sheets": ["日別_11月1日", "日別_11月1日_B", "日別_11月2日"]}
+        self.assertEqual({key: report[key] for key in expected}, expected)
         self.assertEqual(book.sheetnames, ["月間献立", "別シート"] + report["sheets"])
         self.assertEqual(book.active.title, "日別_11月1日")
         main, alternate, second = [book[n] for n in report["sheets"]]
@@ -142,7 +143,7 @@ class DailyMenuTests(unittest.TestCase):
             self.assertEqual(ws.oddHeader.center.text, "月間献立")
             self.assertEqual(ws.page_margins.left, 0.2)
             self.assertEqual(len(ws._images), 0)
-        self.assertEqual(len(book["月間献立"]._images), 2)
+        self.assertEqual(len(book["月間献立"]._images), 3)
         self.assertEqual(len(book["月間献立"]._charts), 1)
         for row in original["月間献立"]:
             for cell in row:
@@ -256,11 +257,11 @@ class DailyMenuTests(unittest.TestCase):
         repeated, second_report = split_menu_daily(result, "月間献立", include_stamps=True)
         self.assertEqual(second_report["stamp_copies"], 3)
         no_stamps, disabled = split_menu_daily(repeated, "月間献立", include_stamps=False)
-        self.assertEqual(disabled["stamps_removed"], 2)
+        self.assertEqual(disabled["stamps_removed"], 0)
         without = openpyxl.load_workbook(BytesIO(no_stamps))
         for name in report["sheets"]:
             self.assertEqual(len(without[name]._images), 0)
-        self.assertEqual(len(without["月間献立"]._images), 2)
+        self.assertEqual(len(without["月間献立"]._images), 4)
         without.close()
         book.close()
 
@@ -292,3 +293,4 @@ class DailyMenuTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

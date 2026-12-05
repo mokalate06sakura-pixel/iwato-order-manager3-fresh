@@ -3291,95 +3291,135 @@ elif page == "⑦ マスタ管理":
 
 
 # ============================================================
-# ⑧ 献立編集（SplitMenuDaily_A3_V4／V6）
+# ⑧ 献立編集（用途別出力／V7）
 # ============================================================
 elif page == "⑧ 献立編集":
+    import hashlib
     import importlib
     import split_menu_daily as _daily_menu
-    if getattr(_daily_menu, "OUTPUT_LAYOUT_REVISION", None) != "daily-menu-v6-20261117":
+    if getattr(_daily_menu, "OUTPUT_LAYOUT_REVISION", None) != "daily-menu-v7-20261204":
         _daily_menu = importlib.reload(_daily_menu)
-    list_menu_sheets = _daily_menu.list_menu_sheets
-    split_menu_daily = _daily_menu.split_menu_daily
 
     st.html(
         '<div class="main-feature-card">'
         '<div class="main-feature-title">🗓️ ⑧ 献立編集</div>'
-        '<div class="main-feature-sub">献立マン/献立予定（実施）表・展開のExcelデータ1か月分を日ごとに1日＝A3縦・1ページに整えます。<br>'
+        '<div class="main-feature-sub">献ダテマンWeb「献立予定（実施）表・展開」のExcelから、用途と期間を選んで献立表を作成します。<br>'
         'セレクト献立の&lt;B&gt;は、該当する日の直後の別シートに分けます。</div>'
         '</div>'
     )
-    st.info("元シートは残し、承認スタンプは下の設定で付ける／付けないを選べます。アップロードした元ファイルは書き換えません。")
-    st.caption("既存の「日別_」シートは作り直します。行数が多い日は、1ページに合わせるため印刷文字が小さくなります。")
+    st.info("元ファイル・元シート・元シートの画像は保持します。承認スタンプは保存用の出力シートに付けます。")
+    st.caption("既存の「日別_」シートは作り直します。発注用・保存用はA3横2枚を上下に並べて使用します。")
 
     def clear_daily_menu_result():
-        for key in ("daily_menu_data", "daily_menu_fname", "daily_menu_report"):
+        for key in ("daily_menu_data", "daily_menu_fname", "daily_menu_report", "daily_menu_result_settings"):
             st.session_state.pop(key, None)
 
-    remove_daily_iwato = st.checkbox(
-        "特養用　いわと常食（A～I列）を除く", value=False, key="daily_menu_remove_iwato",
-        on_change=clear_daily_menu_result,
+    daily_type = st.selectbox(
+        "出力する献立表の種類", list(_daily_menu.OUTPUT_TYPES),
+        format_func=lambda key: _daily_menu.OUTPUT_TYPES[key]["label"],
+        key="daily_menu_type", on_change=clear_daily_menu_result,
     )
-    st.caption("特養用でいわと常食を除くと、残り3区分を自動で均等幅にし、A3の横幅に合わせます。画面上の表は、印刷時の縮小を見込んで横に広くなります。")
-
-    include_daily_stamps = st.checkbox(
-        "承認スタンプ画像を付ける", value=False, key="daily_menu_include_stamps",
-        on_change=clear_daily_menu_result,
+    daily_config = _daily_menu.OUTPUT_TYPES[daily_type]
+    st.html(
+        '<div class="main-feature-card"><div class="main-feature-title">出力設定の確認</div>'
+        f'<div class="main-feature-sub">用紙：A3 ／ 向き：{"縦" if daily_type == "normal" else "横（完成サイズはA2縦相当）"}<br>'
+        f'1日あたりの基本印刷枚数：{daily_config["pages"]}枚 ／ '
+        f'いわと常食：{"除外・残り3区分を拡大" if daily_config["remove_iwato"] else "表示・全4区分"}<br>'
+        f'承認スタンプ：{"あり（元Excelの画像を使用）" if daily_config["stamps"] else "なし"}</div></div>'
     )
-    if remove_daily_iwato:
-        st.caption("V6設定：元シートはスタンプも含めて保持します。スタンプありでは日別・Bシートの表の右上に配置し、スタンプなしでは日別・Bシートへコピーしません。")
-    else:
-        st.caption("チェックあり：元の承認スタンプを日別・Bシートにも引き継ぎます。チェックなし：元シートからも承認スタンプを除去します。他の画像は元シートに残します。")
-
     daily_upload = st.file_uploader(
-        "1か月分の献立表（xlsx）", type=["xlsx"], key="daily_menu_upload",
-        on_change=clear_daily_menu_result,
+        "献立表（xlsx）", type=["xlsx"], key="daily_menu_upload", on_change=clear_daily_menu_result,
     )
+
+    @st.cache_data(show_spinner=False)
+    def inspect_daily_upload(payload, source_sheet, revision):
+        return _daily_menu.inspect_menu(payload, source_sheet)
+
     daily_sheet = None
+    daily_start = daily_end = None
+    daily_settings = None
     if daily_upload is not None:
         try:
-            daily_names, daily_default = list_menu_sheets(daily_upload.getvalue())
+            daily_payload = daily_upload.getvalue()
+            daily_digest = hashlib.sha256(daily_payload).hexdigest()
+            daily_names, daily_default = _daily_menu.list_menu_sheets(daily_payload)
             daily_sheet = st.selectbox(
-                "日別に分ける元シート", daily_names, index=daily_names.index(daily_default),
+                "元シートの選択", daily_names, index=daily_names.index(daily_default),
                 key="daily_menu_sheet", on_change=clear_daily_menu_result,
             )
+            daily_info = inspect_daily_upload(daily_payload, daily_sheet, _daily_menu.OUTPUT_LAYOUT_REVISION)
+            daily_context = (daily_digest, daily_sheet)
+            if st.session_state.get("daily_menu_date_context") != daily_context:
+                clear_daily_menu_result()
+                st.session_state["daily_menu_date_context"] = daily_context
+                st.session_state.pop("daily_menu_start", None)
+                st.session_state.pop("daily_menu_end", None)
+            st.write("出力対象期間")
+            date_left, date_right = st.columns(2)
+            with date_left:
+                daily_start = st.date_input(
+                    "開始日", value=min(daily_info["dates"]), key="daily_menu_start",
+                    on_change=clear_daily_menu_result,
+                )
+            with date_right:
+                daily_end = st.date_input(
+                    "終了日", value=max(daily_info["dates"]), key="daily_menu_end",
+                    on_change=clear_daily_menu_result,
+                )
+            if daily_start > daily_end:
+                clear_daily_menu_result()
+                st.error("開始日は終了日以前にしてください。")
+            else:
+                daily_days = sum(daily_start <= d <= daily_end for d in daily_info["dates"])
+                daily_b_days = sum(daily_start <= d <= daily_end for d in daily_info["select_dates"])
+                daily_basic_pages = daily_days * daily_config["pages"]
+                count_left, count_right = st.columns(2)
+                count_left.metric("対象日数", f"{daily_days}日")
+                count_right.metric("予定印刷枚数", f"{daily_basic_pages + daily_b_days}枚")
+                st.caption(f"通常献立 {daily_basic_pages}枚 ＋ セレクト献立B {daily_b_days}枚（Bは各1枚）。献立が存在しない日は出力しません。")
+                if not daily_days:
+                    st.warning("対象期間に献立がありません。開始日と終了日を確認してください。")
+                daily_settings = (daily_digest, daily_sheet, daily_type, daily_start.isoformat(),
+                                  daily_end.isoformat(), _daily_menu.OUTPUT_LAYOUT_REVISION)
         except Exception as exc:
             clear_daily_menu_result()
-            st.error(str(exc))
+            st.error(f"献立表を読み込めませんでした：{exc}")
 
-    if st.button("🗓️ 日別の献立表を作成", key="daily_menu_run", use_container_width=True):
+    # 設定変更のコールバックに加え、ファイル内容とレイアウト版も照合する。
+    if daily_settings is None or st.session_state.get("daily_menu_result_settings") != daily_settings:
+        clear_daily_menu_result()
+
+    if st.button("献立表を作成", key="daily_menu_run", use_container_width=True):
         clear_daily_menu_result()
         if daily_upload is None:
             st.warning("献立表（xlsx）を選択してください。")
-        elif daily_sheet is not None:
+        elif daily_settings is not None:
             try:
-                with st.spinner("日別の献立表を作成しています…"):
-                    daily_data, daily_report = split_menu_daily(
-                        daily_upload.getvalue(), daily_sheet, include_stamps=include_daily_stamps,
-                        remove_iwato=remove_daily_iwato,
-                        equalize_widths=remove_daily_iwato,
+                with st.spinner("献立表を作成しています…"):
+                    daily_data, daily_report = _daily_menu.split_menu_daily(
+                        daily_payload, daily_sheet, output_type=daily_type,
+                        start_date=daily_start, end_date=daily_end,
                     )
                 st.session_state["daily_menu_data"] = daily_data
-                st.session_state["daily_menu_fname"] = Path(daily_upload.name).stem + "_日別_A3縦.xlsx"
+                st.session_state["daily_menu_fname"] = _daily_menu.output_filename(daily_type, daily_start, daily_end)
                 st.session_state["daily_menu_report"] = daily_report
+                st.session_state["daily_menu_result_settings"] = daily_settings
             except Exception as exc:
-                st.error(f"日別の献立表を作成できませんでした：{exc}")
+                st.error(f"献立表を作成できませんでした：{exc}")
 
     if "daily_menu_data" in st.session_state:
         daily_report = st.session_state["daily_menu_report"]
-        st.success(f"日別の献立表を作成しました！（{daily_report['days']}日分／セレクト献立 {daily_report['select_days']}日）")
+        st.success(f"献立表を作成しました！（{daily_report['days']}日分／通常献立 {daily_report['basic_pages']}枚 ＋ セレクト献立B {daily_report['additional_pages']}枚 ＝ 計{daily_report['total_pages']}枚）")
         if daily_report["include_stamps"]:
-            st.caption(f"承認スタンプあり：元シートの{daily_report['stamps_kept']}個を保持し、日別・Bシートに計{daily_report['stamp_copies']}個を配置しました。")
-        elif daily_report.get("remove_iwato", False):
-            st.caption("日別・Bシートは承認スタンプなしで作成しました。元シートのスタンプは保持しています。")
-        else:
-            st.caption(f"承認スタンプなしで作成しました（元シートから{daily_report['stamps_removed']}個を除去）。")
-        if daily_report.get("remove_iwato", False):
-            st.caption("いわと常食なし（A〜AA列）／" + ("3区分を均等幅・A3幅に調整" if daily_report.get("equalize_widths", False) else "元の列幅を使用"))
+            st.caption(f"承認スタンプあり：出力シートに計{daily_report['stamp_copies']}個を配置しました。元シートの画像は保持しています。")
+        for daily_warning in daily_report["warnings"]:
+            st.warning(daily_warning)
         st.download_button(
-            "📥 日別の献立表をダウンロード", data=st.session_state["daily_menu_data"],
+            "作成した献立表をダウンロード", data=st.session_state["daily_menu_data"],
             file_name=st.session_state["daily_menu_fname"],
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             key="daily_menu_download", use_container_width=True,
         )
-        st.caption("Excelで日別_シートを選び、印刷プレビューを確認してから印刷してください。")
+        st.caption("Excelでは「日別_」で始まる出力シートを選択して印刷してください。A3横の通常献立は1ページ目が上段、2ページ目が下段です。印刷前にプレビューで文字・罫線・承認欄を確認してください。")
+
 
