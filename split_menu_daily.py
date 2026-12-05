@@ -19,7 +19,7 @@ PKG = "http://schemas.openxmlformats.org/package/2006/relationships"
 CT = "http://schemas.openxmlformats.org/package/2006/content-types"
 PREFIX = "日別_"
 MEALS = {"朝食", "昼食", "夕食"}
-OUTPUT_LAYOUT_REVISION = "daily-menu-v7-20261204"
+OUTPUT_LAYOUT_REVISION = "daily-menu-v7.1-20261205"
 OUTPUT_TYPES = {
     "normal": {"label": "① 通常の献立編集（A3縦・1日1枚）", "filename": "献立編集_A3縦", "pages": 1, "orientation": "portrait", "remove_iwato": False, "stamps": False},
     "order": {"label": "② 献立発注用／厨房・切菜室（A3横・1日2枚）", "filename": "献立発注用_A2縦", "pages": 2, "orientation": "landscape", "remove_iwato": False, "stamps": False},
@@ -639,13 +639,13 @@ def _daily_xml(source, selected_rows, shared_formulas, stamp_band=False, transla
     return result
 
 
-def _layout_style(book, style_id, minimum):
+def _layout_style(book, style_id, minimum, heading=False):
     if not hasattr(book, "layout_styles"):
         book.layout_styles = minidom.parseString(book.files["xl/styles.xml"])
         book.label_styles = {}
     if not hasattr(book, "print_style_cache"):
         book.print_style_cache = {}
-    key = style_id, minimum
+    key = style_id, minimum, heading
     if key in book.print_style_cache:
         return book.print_style_cache[key]
     styles = book.layout_styles
@@ -671,6 +671,11 @@ def _layout_style(book, style_id, minimum):
         xf.insertBefore(alignment, protection) if protection is not None else xf.appendChild(alignment)
     alignment.setAttribute("wrapText", "1")
     alignment.setAttribute("shrinkToFit", "0")
+    if heading:
+        alignment.setAttribute("horizontal", "left")
+        alignment.setAttribute("vertical", "center")
+        alignment.setAttribute("textRotation", "0")
+        alignment.setAttribute("indent", "0")
     xf.setAttribute("applyAlignment", "1")
     result = len(_children(xfs))
     xfs.appendChild(xf)
@@ -775,34 +780,54 @@ def _split_position(root, texts, heights, column_count):
     return split, [prefix[split], prefix[last] - prefix[split]], fallback
 
 
-def _print_layout(book, xml, config, plan, stamp_band):
-    doc = minidom.parseString(xml)
+def _heading_layout(book, doc, count):
+    """見出しの右側の空き範囲だけを結合し、別の値・縦結合を保持する。"""
     root = doc.documentElement
-    count = 27 if config["remove_iwato"] else 36
     rows = _children(_first(root, "sheetData"), "row")
-    # 元帳は空セルへの文字のはみ出しで見出しを表示している。
-    # 折り返しを有効にする出力では、空いている見出し欄を結合して幅を確保する。
     merge_node = _first(root, "mergeCells")
     if merge_node is None:
         merge_node = _element(doc, "mergeCells")
         before = next((n for n in _children(root) if n.localName in
                        ("printOptions", "pageMargins", "pageSetup", "headerFooter")), None)
         root.insertBefore(merge_node, before) if before is not None else root.appendChild(merge_node)
+    headings = set()
     for row in rows:
         number = int(row.getAttribute("r"))
         values = {column_index_from_string(coordinate_from_string(c.getAttribute("r"))[0]): book.cell_text(c) or "="
                   for c in _children(row, "c") if book.cell_text(c) or _first(c, "f") is not None}
-        label = values.get(1, "").lstrip()
+        label = values.get(1, "").strip()
         right = count if label.startswith(("現場", "年月日")) else (8 if label in MEALS else 0)
-        if right and not any(1 < c <= right for c in values):
-            overlapping = [m for m in _children(merge_node) if
-                           range_boundaries(m.getAttribute("ref"))[1] <= number <= range_boundaries(m.getAttribute("ref"))[3]]
-            if all(range_boundaries(m.getAttribute("ref"))[1] == range_boundaries(m.getAttribute("ref"))[3]
-                   and range_boundaries(m.getAttribute("ref"))[2] <= right for m in overlapping):
-                for m in overlapping:
-                    merge_node.removeChild(m)
-                merge_node.appendChild(_element(doc, "mergeCell", {"ref": f"A{number}:{get_column_letter(right)}{number}"}))
+        if not right:
+            continue
+        if label.startswith(("現場", "年月日")):
+            headings.add(number)
+        # 空白文字だけのセルでも元の値を残し、数式も上書きしない。
+        right = min([right] + [c - 1 for c in values if 1 < c <= right])
+        overlapping = [(m, range_boundaries(m.getAttribute("ref"))) for m in _children(merge_node)
+                       if range_boundaries(m.getAttribute("ref"))[1] <= number <= range_boundaries(m.getAttribute("ref"))[3]]
+        # AJ1:AJ3のような右端の縦結合は、その手前までを見出し幅に使う。
+        right = min([right] + [a - 1 for _, (a, b, c, d) in overlapping if a <= right and b != d])
+        # 別範囲に続く横結合との重複も避ける。
+        while True:
+            limit = min([right] + [a - 1 for _, (a, b, c, d) in overlapping if a <= right < c])
+            if limit == right:
+                break
+            right = limit
+        if right > 1:
+            for merge, (a, b, c, d) in overlapping:
+                if b == d == number and c <= right:
+                    merge_node.removeChild(merge)
+            merge_node.appendChild(_element(doc, "mergeCell", {"ref": f"A{number}:{get_column_letter(right)}{number}"}))
     merge_node.setAttribute("count", str(len(_children(merge_node))))
+    return headings
+
+
+def _print_layout(book, xml, config, plan, stamp_band):
+    doc = minidom.parseString(xml)
+    root = doc.documentElement
+    count = 27 if config["remove_iwato"] else 36
+    rows = _children(_first(root, "sheetData"), "row")
+    heading_rows = _heading_layout(book, doc, count)
     base_heights, default = _row_points(root)
     texts, records = {}, []
     merges = [range_boundaries(m.getAttribute("ref")) for m in _children(_first(root, "mergeCells"))]
@@ -819,7 +844,8 @@ def _print_layout(book, xml, config, plan, stamp_band):
                 continue
             col = column_index_from_string(coordinate_from_string(cell.getAttribute("r"))[0])
             texts[number][col] = text
-            style, size = _layout_style(book, int(cell.getAttribute("s") or 0), minimum)
+            style, size = _layout_style(book, int(cell.getAttribute("s") or 0), minimum,
+                                        heading=number in heading_rows and col == 1)
             cell.setAttribute("s", str(style))
             end_col, end_row = merged.get((col, number), (col, number))
             records.append((col, number, min(count, end_col), end_row, text, size))
@@ -855,6 +881,9 @@ def _print_layout(book, xml, config, plan, stamp_band):
             continue
         points = [w * digit + column_allowance for w in widths]
         heights = {r: max(base_heights.get(r, default), 1) for r in range(1, len(rows) + 1)}
+        for r in heading_rows:
+            # 旧出力で伸びた見出しの行高も、確保した幅で必要な高さへ計算し直す。
+            heights[r] = min(heights[r], 24)
         for r in heights:
             if not any(texts.get(r, {}).values()) and not (stamp_band and r == 1):
                 heights[r] = min(heights[r], 6)

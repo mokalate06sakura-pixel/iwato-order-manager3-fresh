@@ -3297,7 +3297,7 @@ elif page == "⑧ 献立編集":
     import hashlib
     import importlib
     import split_menu_daily as _daily_menu
-    if getattr(_daily_menu, "OUTPUT_LAYOUT_REVISION", None) != "daily-menu-v7-20261204":
+    if getattr(_daily_menu, "OUTPUT_LAYOUT_REVISION", None) != "daily-menu-v7.1-20261205":
         _daily_menu = importlib.reload(_daily_menu)
 
     st.html(
